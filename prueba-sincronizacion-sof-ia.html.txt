@@ -1,0 +1,151 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Sof IA · Prueba de sincronización (solo lectura)</title>
+<style>
+  body{font-family:system-ui,sans-serif;max-width:760px;margin:2rem auto;padding:0 1rem;line-height:1.45}
+  button,input{font-size:1rem;padding:.6rem .9rem;margin:.3rem 0}
+  input{width:100%;box-sizing:border-box}
+  pre{background:#111;color:#eee;padding:1rem;overflow:auto;white-space:pre-wrap;border-radius:.5rem}
+  .warn{background:#fff3cd;padding:.8rem;border-radius:.5rem}
+</style>
+</head>
+<body>
+<h1>Sof IA · Prueba de sincronización</h1>
+<p class="warn">Solo escribe dos cosas, al pulsar «Unirme»: la membresía en la familia
+(y el aviso de nuevo miembro que genera el servidor) y el rastro de consentimiento,
+igual que la app. Todo lo demás son lecturas. No crea, cambia ni borra registros.
+El código de invitación se escribe a mano y no queda guardado en esta página.</p>
+
+<p>1. Entra con Google eligiendo la cuenta <b>sof.ia.bebe.app@gmail.com</b>.</p>
+<button id="login">Entrar con Google</button>
+<p id="who">Sin sesión todavía.</p>
+
+<p>2. Pega el código de invitación que pasó Pepe y únete como Cuidador.</p>
+<input id="code" autocomplete="off" placeholder="Código de invitación">
+<button id="join" disabled>Unirme y comprobar (solo lectura después)</button>
+<button id="check" disabled>Repetir comprobación de lectura</button>
+
+<h2>Resultado</h2>
+<pre id="out">Esperando…</pre>
+
+<script>
+const BASE = 'https://ckyqsyzzqajhrpvbohyn.supabase.co';
+const KEY = 'sb_publishable_gxWJaHUdQs-oIRNdhMMeSg_KHkh98xL'; // clave publicable de la app
+const EXPECTED_EMAIL = 'sof.ia.bebe.app@gmail.com';
+const out = document.getElementById('out');
+const log = (m) => { out.textContent += '\n' + m; };
+let token = sessionStorage.getItem('sofia_test_token') || null;
+
+const b64url = (buf) => btoa(String.fromCharCode(...new Uint8Array(buf)))
+  .replace(/\+/g,'-').replace(/\//g,'_').replace(/=+$/,'');
+
+async function api(path, opts = {}) {
+  const t0 = performance.now();
+  const res = await fetch(BASE + path, {
+    ...opts,
+    headers: { apikey: KEY, Authorization: 'Bearer ' + (token || KEY),
+               'Content-Type': 'application/json', ...(opts.headers || {}) },
+  });
+  const ms = Math.round(performance.now() - t0);
+  const text = await res.text();
+  let data = null; try { data = JSON.parse(text); } catch {}
+  return { status: res.status, ms, data, text };
+}
+
+document.getElementById('login').onclick = async () => {
+  const verifier = b64url(crypto.getRandomValues(new Uint8Array(48)));
+  sessionStorage.setItem('sofia_test_verifier', verifier);
+  const challenge = b64url(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(verifier)));
+  const redirect = location.href.split('?')[0].split('#')[0];
+  const url = BASE + '/auth/v1/authorize?provider=google'
+    + '&redirect_to=' + encodeURIComponent(redirect)
+    + '&code_challenge=' + challenge + '&code_challenge_method=s256'
+    + '&prompt=select_account&login_hint=' + encodeURIComponent(EXPECTED_EMAIL);
+  location.href = url;
+};
+
+async function finishLogin() {
+  const code = new URLSearchParams(location.search).get('code');
+  if (!code) return;
+  history.replaceState(null, '', location.pathname);
+  const verifier = sessionStorage.getItem('sofia_test_verifier');
+  const r = await api('/auth/v1/token?grant_type=pkce', {
+    method: 'POST', body: JSON.stringify({ auth_code: code, code_verifier: verifier }) });
+  if (r.status !== 200 || !r.data?.access_token) {
+    log('Canje de código falló: HTTP ' + r.status + ' ' + r.text.slice(0, 200)); return;
+  }
+  token = r.data.access_token;
+  sessionStorage.setItem('sofia_test_token', token);
+  log('Sesión Supabase creada en ' + r.ms + ' ms.');
+}
+
+async function whoami() {
+  if (!token) return null;
+  const r = await api('/auth/v1/user');
+  const email = r.data?.email || null;
+  document.getElementById('who').textContent = email
+    ? 'Sesión: ' + email + (email === EXPECTED_EMAIL ? ' ✓' : ' ✗ NO es la cuenta esperada, no unirse')
+    : 'Sesión no válida (HTTP ' + r.status + ').';
+  const ok = email === EXPECTED_EMAIL;
+  document.getElementById('join').disabled = !ok;
+  document.getElementById('check').disabled = !ok;
+  return ok ? r.data : null;
+}
+
+async function check(label) {
+  log('--- ' + label + ' ' + new Date().toLocaleTimeString('es-ES') + ' ---');
+  const babies = await api('/rest/v1/sofia_babies?select=id,name,updated_at,sleep_timer,sleep_revision');
+  log('Bebés visibles: HTTP ' + babies.status + ' en ' + babies.ms + ' ms → '
+      + JSON.stringify((babies.data || []).map(b => ({ name: b.name, updated_at: b.updated_at,
+        sleep_timer: b.sleep_timer, sleep_revision: b.sleep_revision }))));
+  if (!Array.isArray(babies.data) || !babies.data.length) return;
+  const babyId = babies.data[0].id;
+  const members = await api('/rest/v1/sofia_family_members?select=display_name,family_role,permission,created_at&baby_id=eq.' + babyId);
+  log('Miembros: HTTP ' + members.status + ' en ' + members.ms + ' ms → ' + JSON.stringify(members.data));
+  for (const type of ['sleep','feeding','diaper','growth']) {
+    const r = await api('/rest/v1/sofia_entries?select=id,start_ms,end_ms,updated_at&baby_id=eq.' + babyId
+      + '&entry_type=eq.' + type + '&order=start_ms.desc&limit=1000');
+    const rows = Array.isArray(r.data) ? r.data : [];
+    const last = rows[0] ? { start: new Date(rows[0].start_ms).toLocaleString('es-ES'),
+      end: rows[0].end_ms ? new Date(rows[0].end_ms).toLocaleString('es-ES') : null,
+      updated_at: rows[0].updated_at } : null;
+    log(type + ': ' + rows.length + ' registros, HTTP ' + r.status + ' en ' + r.ms + ' ms, último: ' + JSON.stringify(last));
+  }
+  for (const table of ['sofia_extra_records','sofia_calendar_events']) {
+    const r = await api('/rest/v1/' + table + '?select=id&baby_id=eq.' + babyId + '&limit=1000');
+    log(table + ': ' + (Array.isArray(r.data) ? r.data.length : 'HTTP ' + r.status) + ' en ' + r.ms + ' ms');
+  }
+}
+
+document.getElementById('join').onclick = async () => {
+  const code = document.getElementById('code').value.trim();
+  if (!code) { log('Falta el código.'); return; }
+  out.textContent = 'Uniéndome…';
+  const r = await api('/rest/v1/rpc/join_sofia_family', { method: 'POST',
+    body: JSON.stringify({ p_invite_code: code, p_display_name: 'Muse (prueba)', p_family_role: 'Cuidador' }) });
+  log('join_sofia_family: HTTP ' + r.status + ' en ' + r.ms + ' ms'
+      + (r.status >= 300 ? ' ' + r.text.slice(0, 300) : ' → bebé: ' + (r.data?.name || '?')));
+  if (r.status >= 300 || !r.data?.id) return;
+  const c = await api('/rest/v1/rpc/record_sofia_consent', { method: 'POST',
+    body: JSON.stringify({ p_baby_id: r.data.id, p_scope: 'join-family', p_legal_version: '2026-12-20' }) });
+  log('record_sofia_consent: HTTP ' + c.status + ' en ' + c.ms + ' ms'
+      + (c.status >= 300 ? ' ' + c.text.slice(0, 300) : ''));
+  await check('Primera lectura tras unirse');
+  await new Promise(res => setTimeout(res, 5000));
+  await check('Segunda lectura 5 s después (debe coincidir)');
+  log('FIN. No se ha creado, cambiado ni borrado ningún registro.');
+};
+
+document.getElementById('check').onclick = async () => {
+  out.textContent = 'Comprobando…';
+  await check('Lectura');
+  log('FIN.');
+};
+
+(async () => { out.textContent = 'Listo.'; await finishLogin(); await whoami(); })();
+</script>
+</body>
+</html>
